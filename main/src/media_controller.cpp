@@ -37,7 +37,7 @@ namespace {
 constexpr int kScreenW = 320;
 constexpr int kScreenH = 170;
 constexpr int kTopY = 22;
-constexpr const char *kAppVersion = "0.1.0-m5stack21 (LCD / HDMI DMA)";
+constexpr const char *kAppVersion = "0.1.0-m5stack22 (LCD / HDMI / SPI)";
 constexpr const char *kDeviceId = "m5cardputerzero";
 constexpr const char *kMpvSocket = "/tmp/m5cardputer-streamplayer-mpv.sock";
 constexpr const char *kControlPipe = "/tmp/m5streamplayer-control";
@@ -1899,24 +1899,68 @@ static bool hdmi_output_connected()
 {
     const char *skip = getenv("M5_STREAMPLAYER_SKIP_HDMI_CHECK");
     if (skip && (strcmp(skip, "1") == 0 || strcmp(skip, "true") == 0)) return true;
-    DIR *dir = opendir("/sys/class/drm");
-    if (!dir) return true;
+    return !streamplayer::connected_hdmi_output().empty();
+}
 
-    int status_count = 0;
-    struct dirent *entry = nullptr;
-    while ((entry = readdir(dir)) != nullptr) {
-        if (!strstr(entry->d_name, "HDMI")) continue;
-        std::string path = std::string("/sys/class/drm/") + entry->d_name + "/status";
-        std::string status = to_lower(read_first_line_file(path));
-        if (status.empty()) continue;
-        status_count++;
-        if (status == "connected") {
-            closedir(dir);
-            return true;
-        }
+static bool unix_socket_connectable(const std::string &path)
+{
+    if (path.empty() || path.size() >= sizeof(sockaddr_un::sun_path)) return false;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return false;
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
+    bool ok = (connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0);
+    close(fd);
+    return ok;
+}
+
+static std::string detect_live_wayland_socket(const std::string &rt)
+{
+    const char *env_disp = getenv("WAYLAND_DISPLAY");
+    if (env_disp && *env_disp) {
+        std::string full = (env_disp[0] == '/') ? std::string(env_disp) : (rt + "/" + env_disp);
+        if (unix_socket_connectable(full)) return env_disp;
     }
-    closedir(dir);
-    return status_count == 0;
+    // Check live labwc/wf-panel-pi/pcmanfm-pi Wayland socket first (avoids stale wayland-0).
+    for (const char *cand : {"wayland-1", "wayland-0"}) {
+        if (unix_socket_connectable(rt + "/" + cand)) return cand;
+    }
+    // Fallback to existence check if socket probe is blocked.
+    for (const char *cand : {"wayland-1", "wayland-0"}) {
+        if (path_exists((rt + "/" + cand).c_str())) return cand;
+    }
+    return {};
+}
+
+static std::string prokuon_lease_path()
+{
+    const char *home = getenv("HOME");
+    std::string base = (home && *home) ? std::string(home) : "/home/pi";
+    return base + "/.cache/prokuon-screen/lease.json";
+}
+
+static void acquire_prokuon_top_lease(pid_t owner_pid)
+{
+    const char *home = getenv("HOME");
+    std::string base = (home && *home) ? std::string(home) : "/home/pi";
+    std::string dir = base + "/.cache/prokuon-screen";
+    mkdir((base + "/.cache").c_str(), 0755);
+    mkdir(dir.c_str(), 0755);
+    std::string path = prokuon_lease_path();
+    std::string tmp = path + ".tmp";
+    std::ofstream out(tmp);
+    if (!out) return;
+    out << "{\"pid\":" << static_cast<long long>(owner_pid)
+        << ",\"app\":\"streamplayer\",\"mode\":\"wayland\",\"scale\":1.0,\"ts\":"
+        << static_cast<long long>(time(nullptr)) << "}\n";
+    out.close();
+    rename(tmp.c_str(), path.c_str());
+}
+
+static void release_prokuon_top_lease()
+{
+    unlink(prokuon_lease_path().c_str());
 }
 
 static void prepare_hdmi_output_mode()
@@ -2589,14 +2633,19 @@ public:
             return false;
         }
         const auto output_size = streamplayer::desktop_output_size();
-        const auto target_profile = streamplayer::video_profile(small_screen, output_size.first, output_size.second);
+        const auto target_profile = streamplayer::video_profile(
+            small_screen, output_size.first, output_size.second, item.width, item.height);
         const int target_width = target_profile.width;
         const int target_height = target_profile.height;
         const int target_video_bitrate = target_profile.video_bitrate;
         const int target_max_bitrate = target_profile.video_bitrate + target_profile.audio_bitrate;
+        const std::string target_bitrate_label =
+            (target_video_bitrate >= 1000000 && target_video_bitrate % 1000000 == 0)
+            ? (std::to_string(target_video_bitrate / 1000000) + "Mbps")
+            : (std::to_string(target_video_bitrate / 1000) + "kbps");
         const std::string target_label = small_screen ? "320x170" :
             std::to_string(target_width) + "x" + std::to_string(target_height) + "@24 <=" +
-            std::to_string(target_video_bitrate / 1000000) + "Mbps";
+            target_bitrate_label;
         app_log("PlaybackInfo request item=" + item.id + " name=" + item.name +
                 " codec=" + item.video_codec + "/" + item.audio_codec +
                 " size=" + std::to_string(item.width) + "x" + std::to_string(item.height) +
@@ -3074,6 +3123,9 @@ public:
         last_gstreamer_refresh_ms_ = 0;
         unlink(kMpvSocket);
         cleanup_temporary_seek_playlist();
+        if (!preserve_kms) {
+            release_prokuon_top_lease();
+        }
     }
 
     bool pause()
@@ -3105,10 +3157,7 @@ public:
     static bool desktop_video_available()
     {
         const std::string runtime = runtime_dir();
-        const char *display = getenv("WAYLAND_DISPLAY");
-        const bool wayland = display && *display
-            ? path_exists((display[0] == '/' ? std::string(display) : runtime + "/" + display).c_str())
-            : path_exists((runtime + "/wayland-0").c_str()) || path_exists((runtime + "/wayland-1").c_str());
+        const bool wayland = !detect_live_wayland_socket(runtime).empty();
         return !streamplayer::connected_hdmi_output().empty() &&
                wayland && command_exists("mpv");
     }
@@ -3125,6 +3174,7 @@ public:
             pid_ = -1;
             paused_ = false;
             release_kms_exclusive();
+            release_prokuon_top_lease();
             cleanup_temporary_seek_playlist();
             return false;
         }
@@ -3134,6 +3184,7 @@ public:
             pid_ = -1;
             paused_ = false;
             release_kms_exclusive();
+            release_prokuon_top_lease();
             cleanup_temporary_seek_playlist();
             return false;
         }
@@ -3410,15 +3461,9 @@ private:
         std::string rt = runtime_dir();
         if (path_exists(rt.c_str())) setenv("XDG_RUNTIME_DIR", rt.c_str(), 1);
 
-        if (!getenv("WAYLAND_DISPLAY")) {
-            if (path_exists((rt + "/wayland-0").c_str())) {
-                setenv("WAYLAND_DISPLAY", "wayland-0", 1);
-                ok = true;
-            } else if (path_exists((rt + "/wayland-1").c_str())) {
-                setenv("WAYLAND_DISPLAY", "wayland-1", 1);
-                ok = true;
-            }
-        } else {
+        const std::string live_wl = detect_live_wayland_socket(rt);
+        if (!live_wl.empty()) {
+            setenv("WAYLAND_DISPLAY", live_wl.c_str(), 1);
             ok = true;
         }
 
@@ -3501,12 +3546,32 @@ private:
     {
         const std::string hdmi_output = desktop_video ? streamplayer::connected_hdmi_output() : std::string();
         if (desktop_video && hdmi_output.empty()) {
-            error = "HDMI 已断开，请连接外屏后重试。";
+            error = "外接屏已断开，请连接外屏后重试。";
             return false;
+        }
+        const bool is_spi_ext = desktop_video && (hdmi_output.rfind("SPI-", 0) == 0);
+        if (is_spi_ext) {
+            // Lease Prokuon top screen and wait briefly for daemon to yield and reset scale=1.0
+            // so mpv renders pixel-exact 320x240 without compositor fractional double-scaling.
+            acquire_prokuon_top_lease(getpid());
+            const char *home = getenv("HOME");
+            std::string state_path = std::string((home && *home) ? home : "/home/pi") +
+                                     "/.cache/prokuon-screen/state.json";
+            for (int i = 0; i < 16; ++i) {
+                usleep(50000);
+                std::ifstream sf(state_path);
+                std::string st((std::istreambuf_iterator<char>(sf)),
+                               std::istreambuf_iterator<char>());
+                if (st.find("\"lease:streamplayer\"") != std::string::npos) {
+                    usleep(100000);
+                    break;
+                }
+            }
         }
         unlink(kMpvSocket);
         pid_ = fork();
         if (pid_ < 0) {
+            if (is_spi_ext) release_prokuon_top_lease();
             error = "fork failed.";
             app_log("HdmiPlayer mpv fork failed");
             return false;
@@ -3545,6 +3610,9 @@ private:
         backend_ = "mpv";
         desktop_video_ = desktop_video;
         paused_ = start_paused;
+        if (is_spi_ext && pid_ > 0) {
+            acquire_prokuon_top_lease(pid_);
+        }
         started_monotonic_ms_ = monotonic_ms();
         last_start_offset_supported_ = true;
         app_log("HdmiPlayer mpv started pid=" + std::to_string(static_cast<long long>(pid_)) +
