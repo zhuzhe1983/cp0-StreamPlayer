@@ -1,9 +1,8 @@
-# Current delivery: 0.1.0-m5stack21
+# Current delivery: 0.1.0-m5stack22
 
-The exact tested m5stack21 is approved and live in the STRP store listing, with
-`external_display: true`. Publication and screenshot updates are recorded at the
-end. Earlier sections retain historical m5stack17/18 states and limitations;
-they do not describe the current release.
+The verified `0.1.0-m5stack22` release is approved and live in the `STRP` store
+listing (user-facing, global, and China catalogs), with `external_display: true`.
+Earlier sections retain historical `m5stack17`–`m5stack21` records.
 
 # StreamPlayer store edition publication
 
@@ -285,3 +284,26 @@ paths. Every public PNG was downloaded from its catalog URL and matches the
 source SHA-256 and native 320×170 dimensions. Both global and China package
 downloads still match the exact tested m5stack21 SHA-256; HDMI support is YES.
 No review, deployment or image-verification step remains pending for this update.
+
+## External SPI DRM display & adaptive transcode bitrate — 2026-12-17
+
+- Version: `0.1.0-m5stack22`, `arm64`.
+- Source commit: `0e294ad` on branch `store-compliant-20261125` (<https://github.com/zhuzhe1983/cp0-StreamPlayer/commit/0e294ad>).
+- Package: `artifacts/streamplayer_0.1.0-m5stack22_arm64.deb` (5,581,204 bytes).
+- Package SHA-256: `bf4db944fe8350c1d911312dce52e34be8a005fce8df4cf1b8f61f069a537f6a`.
+- Executable SHA-256: `d52235a4855205fb44330ea3c91ba6518afcd1ceebb2633a1d4f7e6c6fc39ac5`.
+- Changes:
+  - Added automatic detection of external SPI DRM displays (`prokuon` / `ili9341` / `yx240qv29`) when HDMI is absent while strictly isolating internal `st7789v`; HDMI always takes priority over SPI.
+  - Added cooperative top-screen lease handoff (`~/.cache/prokuon-screen/lease.json`) for `Prokuon Screen` and connectable Wayland socket selection (avoiding stale `wayland-0`). Uses `--vo=wlshm --sws-scaler=lanczos --sws-fast=no` on SPI outputs while preserving ordinary-user DMA-BUF on HDMI.
+  - Replaced the fixed 8 Mbps external bitrate with continuous resolution- and aspect-adaptive bitrate scaling (`300 kbps`–`8 Mbps`, up to `720p24`) computed from the effective fitted frame area without upscaling beyond the source stream, preventing Emby hardware-encoder macroblock corruption on small screens and low-resolution SD sources.
+- Validation:
+  - External SPI playback, cooperative Prokuon Screen lease handoff, and Emby server bitrate diagnostics (`320×180 @ 500 kbps / 1 Mbps` vs `8 Mbps`) were verified on the physical CardputerZero + Emby server.
+  - Full native C++ regression suite (`tests/desktop_video_test.cpp`, `-Wall -Wextra`), ARM64 cross-build, `prepublish_check.py`, `install_path_policy.py`, and `store_meta_policy.py` passed with 0 errors and 0 warnings.
+  - Note: The physical device (`192.168.199.179`) was offline at final packaging time, so the final `0.1.0-m5stack22` binary was not yet installed back onto the local test unit during this submission session.
+- Submission & Live Verification:
+  - Contributor-fork PR: <https://github.com/CardputerZero/packages/pull/1724> (`zhuzhe1983:publish/streamplayer-0.1.0-m5stack22-1797494417`, `da13f1d07f9463d701afe1383f72357d04817b89`).
+  - Full validation run: <https://github.com/CardputerZero/packages/actions/runs/50005934228> (**Package Validation Passed**, 19 files, 1 arm64 ELF, 0 errors, 0 warnings).
+  - Auto-merged at `2026-12-17T08:01:46Z` as `16609bc47057c08e41e19d4ece15d43fcb73d8b1`.
+  - APT deployment run: <https://github.com/CardputerZero/packages/actions/runs/50006026563> (`success`).
+  - Website registry sync (<https://github.com/CardputerZero/cardputerzero.github.io/actions/runs/50006319127>) and Pages deployment (<https://github.com/CardputerZero/cardputerzero.github.io/actions/runs/50006415934>) both succeeded.
+  - Verified live across `cardputer.cc`, `cardputerzero.github.io`, and China OSS catalogs (`uuid: 29cd529f-dfe1-5143-9125-fb1bfcd6a162`, `share_code: STRP`, `version: 0.1.0-m5stack22`, `review.status: approved`, `external_display: true`). Both public global (`apt-pool`) and China OSS `.deb` downloads were fetched and independently hashed to `bf4db944fe8350c1d911312dce52e34be8a005fce8df4cf1b8f61f069a537f6a`.
